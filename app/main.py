@@ -80,6 +80,7 @@ class BatchOut(BaseModel):
     submitted_at: Any = None
     started_at: Any = None
     finished_at: Any = None
+    revoked_at: Any = None
 
 
 class StationOut(BaseModel):
@@ -103,6 +104,42 @@ class SubmitResult(BaseModel):
     batch: BatchOut
 
 
+class RevokeRequest(BaseModel):
+    batch_ids: list[str] = Field(
+        min_length=1,
+        max_length=500,
+        description=(
+            "Whole group of lot ids to revoke together. The request is atomic: "
+            "if any id is unknown, already committed, already failed or already "
+            "revoked, the entire group is rejected and nothing changes state."
+        ),
+    )
+
+    @field_validator("batch_ids")
+    @classmethod
+    def _non_blank_unique(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            batch_id = value.strip()
+            if not batch_id:
+                raise ValueError("batch_id must not be blank")
+            if len(batch_id) > 128:
+                raise ValueError("batch_id must be at most 128 characters")
+            if batch_id in seen:
+                raise ValueError(f"batch_id '{batch_id}' appears more than once")
+            seen.add(batch_id)
+            cleaned.append(batch_id)
+        return cleaned
+
+
+class RevokeResult(BaseModel):
+    revoked: list[BatchOut] = Field(
+        description="Records now in terminal 'revoked' state, in request order"
+    )
+    count: int = Field(description="Number of batches revoked")
+
+
 # --------------------------------------------------------------------- app
 
 
@@ -118,12 +155,13 @@ def create_app(engine: TrainingEngine | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Probe Calibration Async SGD API",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "Asynchronous bounded-staleness SGD over two local training stations "
             "with simulated per-station compute latency. Batches carry a lot id, "
-            "are idempotent on retry, and expose weights, version, progress and "
-            "recompute counts."
+            "are idempotent on retry, expose weights, version, progress and "
+            "recompute counts, and can be revoked as an atomic group before they "
+            "enter the model."
         ),
         lifespan=lifespan,
     )
@@ -152,6 +190,33 @@ def create_app(engine: TrainingEngine | None = None) -> FastAPI:
         return SubmitResult(
             duplicate=duplicate, batch=BatchOut(**eng().batch_view(record))
         )
+
+    @app.post("/batches/revoke", response_model=RevokeResult)
+    async def revoke_batches(payload: RevokeRequest) -> RevokeResult:
+        """Revoke a whole group of lots before they enter the model.
+
+        Atomic group semantics: any unknown, already committed, already failed
+        or already revoked id rejects the whole request with a reason and the
+        other lots keep their state unchanged. On success every listed lot is
+        terminal ``revoked``: it can never update weights/version, a re-post of
+        the same id returns the original revoked record, queued lots leave the
+        station queue immediately, and a running lot frees its station — if it
+        held the exclusive commit fence the gate is released without waiting
+        out its compute delay.
+        """
+
+        report = await eng().revoke_batches(payload.batch_ids)
+        if not report.accepted:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "reason": report.reason,
+                    "batch_id": report.rejected_id,
+                    "message": report.detail,
+                },
+            )
+        views = [BatchOut(**eng().batch_view(r)) for r in report.revoked]
+        return RevokeResult(revoked=views, count=len(views))
 
     @app.get("/batches/{batch_id}", response_model=BatchOut)
     async def get_batch(batch_id: str) -> BatchOut:

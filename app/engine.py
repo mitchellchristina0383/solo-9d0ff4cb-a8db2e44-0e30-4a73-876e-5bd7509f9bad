@@ -33,7 +33,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-BatchStatus = Literal["queued", "running", "committed", "failed"]
+BatchStatus = Literal["queued", "running", "committed", "failed", "revoked"]
 
 
 def utcnow() -> datetime:
@@ -77,6 +77,7 @@ class BatchRecord:
     submitted_at: datetime = field(default_factory=utcnow)
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    revoked_at: datetime | None = None
 
     @property
     def sample_count(self) -> int:
@@ -91,9 +92,31 @@ class _Station:
     task: asyncio.Task[None] | None = None
     busy: bool = False
     current_batch_id: str | None = None
+    current_task: asyncio.Task[None] | None = None
     processed: int = 0
     committed: int = 0
     recomputes: int = 0
+    # Ids revoked while still queued. The station discards them at dequeue
+    # (settling the queue's task_done bookkeeping there) instead of having the
+    # queue rewritten, which would corrupt its join counters.
+    revoked_queue_ids: set[str] = field(default_factory=set)
+
+
+@dataclass
+class RevocationReport:
+    """Outcome of a group revocation request.
+
+    ``accepted`` is True only when *every* requested id was revoked; in that
+    case ``revoked`` holds the records in request order.  Otherwise ``rejected``
+    lists the first blocking id with a machine-readable reason and nothing in
+    the group changed state.
+    """
+
+    accepted: bool
+    revoked: list[BatchRecord]
+    rejected_id: str | None = None
+    reason: str | None = None
+    detail: str | None = None
 
 
 def compute_mse_gradient(
@@ -126,6 +149,7 @@ class TrainingEngine:
         *,
         initial_intercept: float = 0.0,
         initial_slope: float = 0.0,
+        sleep_func: Any | None = None,
     ) -> None:
         if station_configs is None:
             station_configs = {
@@ -140,6 +164,9 @@ class TrainingEngine:
         self._total_recomputes = 0
         self._last_update_at: datetime | None = None
         self._last_batch_id: str | None = None
+        # Injection point for the simulated compute delay (defaults to the
+        # real asyncio.sleep); tests use it to assert delays are preempted.
+        self._sleep = sleep_func or asyncio.sleep
 
         self._batches: dict[str, BatchRecord] = {}
         self._stations: dict[int, _Station] = {
@@ -149,6 +176,7 @@ class TrainingEngine:
         self._registry_lock = asyncio.Lock()
         self._commit_lock = asyncio.Lock()
         self._started = False
+        self._stopping = False
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -156,15 +184,22 @@ class TrainingEngine:
         if self._started:
             return
         self._started = True
+        self._stopping = False
         for station in self._stations.values():
             station.task = asyncio.create_task(
                 self._station_loop(station), name=f"station-{station.station_id}"
             )
 
     async def stop(self) -> None:
+        self._stopping = True
         tasks = [
             st.task for st in self._stations.values() if st.task is not None
         ]
+        # Attempt tasks run as children of the loop tasks; cancel them as well
+        # so an in-flight simulated compute does not outlive the station.
+        for station in self._stations.values():
+            if station.current_task is not None:
+                tasks.append(station.current_task)
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -210,6 +245,7 @@ class TrainingEngine:
             "submitted_at": record.submitted_at,
             "started_at": record.started_at,
             "finished_at": record.finished_at,
+            "revoked_at": record.revoked_at,
         }
 
     def station_view(self, station_id: int) -> dict[str, Any]:
@@ -223,7 +259,7 @@ class TrainingEngine:
             "max_recomputes": cfg.max_recomputes,
             "busy": station.busy,
             "current_batch_id": station.current_batch_id,
-            "queue_depth": station.queue.qsize(),
+            "queue_depth": self._effective_queue_depth(station),
             "batches_processed": station.processed,
             "batches_committed": station.committed,
             "recomputes": station.recomputes,
@@ -276,11 +312,111 @@ class TrainingEngine:
             if value is not None:
                 setattr(cfg, name, value)
 
+    # ------------------------------------------------------------- revocation
+
+    async def revoke_batches(self, batch_ids: list[str]) -> RevocationReport:
+        """Revoke a whole group of lots atomically.
+
+        Every id must currently exist and still be eligible (``queued`` or
+        ``running``).  If any id is unknown, already committed, already failed
+        or already revoked, the whole request is rejected with the reason and
+        every batch keeps its prior state.  On success the records become
+        terminal ``revoked``: queued ids are pulled out of the station queue
+        (so queue depth / auto-balance count only the remaining lots) and
+        running attempts are cancelled so the station frees up immediately —
+        a fenced attempt also releases the commit gate without waiting out
+        its simulated compute delay.
+        """
+
+        async with self._registry_lock:
+            for batch_id in batch_ids:
+                record = self._batches.get(batch_id)
+                if record is None:
+                    return RevocationReport(
+                        accepted=False,
+                        revoked=[],
+                        rejected_id=batch_id,
+                        reason="not_found",
+                        detail=f"batch '{batch_id}' does not exist",
+                    )
+                if record.status == "committed":
+                    return RevocationReport(
+                        accepted=False,
+                        revoked=[],
+                        rejected_id=batch_id,
+                        reason="already_committed",
+                        detail=(
+                            f"batch '{batch_id}' already entered the model "
+                            f"at version {record.committed_version} and cannot be revoked"
+                        ),
+                    )
+                if record.status == "failed":
+                    return RevocationReport(
+                        accepted=False,
+                        revoked=[],
+                        rejected_id=batch_id,
+                        reason="already_failed",
+                        detail=(
+                            f"batch '{batch_id}' already failed: {record.error or 'unknown error'}"
+                        ),
+                    )
+                if record.status == "revoked":
+                    return RevocationReport(
+                        accepted=False,
+                        revoked=[],
+                        rejected_id=batch_id,
+                        reason="already_revoked",
+                        detail=f"batch '{batch_id}' was already revoked",
+                    )
+
+            # All eligible: flip the whole group under one lock so a concurrent
+            # worker can never commit a lot that is mid-revocation.
+            now = utcnow()
+            tasks_to_cancel: list[asyncio.Task[None]] = []
+            revoked: list[BatchRecord] = []
+            for batch_id in batch_ids:
+                record = self._batches[batch_id]
+                station = self._stations[record.station_id]
+                if record.status == "queued":
+                    # The id keeps its place in the asyncio.Queue until the
+                    # worker dequeues and discards it; marking it here lets the
+                    # station report the remaining depth without a queue rewrite.
+                    station.revoked_queue_ids.add(batch_id)
+                elif record.status == "running":
+                    task = station.current_task
+                    if task is not None and not task.done():
+                        tasks_to_cancel.append(task)
+                record.status = "revoked"
+                record.finished_at = now
+                record.revoked_at = now
+                revoked.append(record)
+
+        # Cancellation and task teardown happen outside the registry lock; the
+        # workers themselves never acquire it, so this cannot deadlock.
+        for task in tasks_to_cancel:
+            task.cancel()
+        for task in tasks_to_cancel:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return RevocationReport(accepted=True, revoked=revoked)
+
+    def _effective_queue_depth(self, station: _Station) -> int:
+        """Pending lots excluding ones already revoked but not yet dequeued."""
+
+        return max(
+            station.queue.qsize() - len(station.revoked_queue_ids), 0
+        )
+
     # ------------------------------------------------------------- worker logic
 
     def _least_loaded_station(self) -> int:
         def load(station: _Station) -> tuple[int, int]:
-            return (station.queue.qsize() + int(station.busy), station.station_id)
+            return (
+                self._effective_queue_depth(station) + int(station.busy),
+                station.station_id,
+            )
 
         return min(self._stations.values(), key=load).station_id
 
@@ -288,6 +424,13 @@ class TrainingEngine:
         """Version and weight copy captured when a station starts an attempt."""
 
         return self._version, self._weights.copy()
+
+    async def _compute_delay(
+        self, station: _Station, record: BatchRecord, cfg: StationConfig
+    ) -> None:
+        """Simulated per-attempt compute latency, interruptible by revocation."""
+
+        await self._sleep(max(cfg.latency_ms, 0.0) / 1000.0)
 
     def _commit(
         self,
@@ -331,7 +474,15 @@ class TrainingEngine:
             snap_version, snap_weights = self._snapshot()
             record.attempts += 1
             record.status = "running"
-            await asyncio.sleep(max(cfg.latency_ms, 0.0) / 1000.0)
+            await self._compute_delay(station, record, cfg)
+            if record.status == "revoked":
+                # Revoked while holding the gate: release it at once so other
+                # batches need not wait out a delay they no longer owe.
+                logger.info(
+                    "batch %s revoked during fenced attempt; gate released without commit",
+                    record.batch_id,
+                )
+                return
             gradient, loss = compute_mse_gradient(snap_weights, record.samples)
             lag = self._version - snap_version  # always 0 while fenced
             self._commit(record, cfg, gradient, loss, lag, forced=True)
@@ -346,6 +497,10 @@ class TrainingEngine:
         record = self._batches.get(batch_id)
         if record is None:  # defensive: queue only contains registered IDs
             return
+        if record.status == "revoked":
+            # Pulled from the queue (or revoked in the dispatch window) before
+            # the station ever started work on it.
+            return
 
         station.busy = True
         station.current_batch_id = batch_id
@@ -353,6 +508,8 @@ class TrainingEngine:
             record.started_at = utcnow()
         try:
             while True:
+                if record.status == "revoked":
+                    return
                 cfg = station.config.clone()
 
                 # ``attempts > 0`` guarantees every batch gets at least one
@@ -368,12 +525,21 @@ class TrainingEngine:
                 if record.started_at is None:  # pragma: no cover - set above
                     record.started_at = utcnow()
 
-                await asyncio.sleep(max(cfg.latency_ms, 0.0) / 1000.0)
+                await self._compute_delay(station, record, cfg)
+                if record.status == "revoked":
+                    # Cancelled mid-compute (or revoked without cancellation
+                    # being delivered yet): stop before touching the model.
+                    return
                 gradient, loss = compute_mse_gradient(
                     snap_weights, record.samples
                 )
 
                 async with self._commit_lock:
+                    # Authoritative guard: a revoked lot must never update the
+                    # weights or bump the version, even if cancellation has not
+                    # been delivered to this task yet.
+                    if record.status == "revoked":
+                        return
                     lag = self._version - snap_version
                     if lag <= cfg.max_staleness:
                         self._commit(
@@ -402,15 +568,41 @@ class TrainingEngine:
         while True:
             batch_id = await station.queue.get()
             try:
-                await self._process_batch(station, batch_id)
+                if batch_id in station.revoked_queue_ids:
+                    # Revoked while still waiting: drop it without computing.
+                    station.revoked_queue_ids.discard(batch_id)
+                    continue
+                record = self._batches.get(batch_id)
+                if record is not None and record.status == "revoked":
+                    # Revoked after dequeue but before the attempt started.
+                    # ``_process_batch`` repeats this guard for the window
+                    # between task creation and its first suspension point.
+                    continue
+
+                # Run each attempt in its own task so a revocation can cancel
+                # the in-flight compute without tearing down the station.
+                attempt = asyncio.create_task(
+                    self._process_batch(station, batch_id),
+                    name=f"station-{station.station_id}-{batch_id}",
+                )
+                station.current_task = attempt
+                await attempt
             except asyncio.CancelledError:
-                raise
+                # Either the engine is shutting down or this attempt was
+                # cancelled by a group revocation; propagate during shutdown,
+                # otherwise keep the worker alive.
+                if self._stopping:
+                    raise
             except Exception as exc:  # keep the worker alive; surface via API
                 logger.exception("batch %s failed on station %d", batch_id, station.station_id)
                 record = self._batches.get(batch_id)
-                if record is not None and record.status != "committed":
+                if (
+                    record is not None
+                    and record.status not in ("committed", "revoked")
+                ):
                     record.status = "failed"
                     record.error = f"{type(exc).__name__}: {exc}"
                     record.finished_at = utcnow()
             finally:
+                station.current_task = None
                 station.queue.task_done()
